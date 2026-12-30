@@ -240,13 +240,23 @@ func saveImage(ctx context.Context, cli *client.Client, image, path string) erro
 	if err != nil {
 		return err
 	}
-	defer reader.Close()
+	defer func(reader io.ReadCloser) {
+		err := reader.Close()
+		if err != nil {
+			fmt.Println(err)
+		}
+	}(reader)
 
 	file, err := os.Create(path)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func(file *os.File) {
+		err := file.Close()
+		if err != nil {
+			fmt.Println(err)
+		}
+	}(file)
 
 	_, err = io.Copy(file, reader)
 	return err
