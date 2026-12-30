@@ -1,16 +1,19 @@
 package main_test
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/client"
 	. "github.com/smartystreets/goconvey/convey"
 
 	"github.com/pygmystack/pygmy/internal/runtime/docker/internals"
@@ -23,17 +26,7 @@ const (
 )
 
 var (
-	dindID          string
-	binaryReference = func() string {
-		switch runtime.GOARCH {
-		case "arm64":
-			return "pygmy-linux-arm64"
-		case "arm":
-			return "pygmy-linux-arm"
-		default:
-			return "pygmy-linux-amd64"
-		}
-	}()
+	dindID string
 )
 
 type config struct {
@@ -55,7 +48,20 @@ func setup(t *testing.T, config *config) {
 		t.Fatal(err)
 	}
 
-	examplesDir := prepareExamplesDir(t)
+	version, err := cli.ServerVersion(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	binaryReference := fmt.Sprintf("pygmy-%v-%v", version.Os, version.Arch)
+	buildsDir := prepareBuildsDir(t, binaryReference, version.Os, version.Arch)
+
+	currentWorkingDirectory, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	examplesDir := filepath.Join(currentWorkingDirectory, "examples")
 
 	var cleanCmd = fmt.Sprintf("/builds/%v clean", binaryReference)
 	var statusCmd = fmt.Sprintf("/builds/%v status", binaryReference)
@@ -66,30 +72,35 @@ func setup(t *testing.T, config *config) {
 		cleanCmd = fmt.Sprintf("/builds/%v clean --config %v", binaryReference, config.configpath)
 		statusCmd = fmt.Sprintf("/builds/%v status --config %v", binaryReference, config.configpath)
 		upCmd = fmt.Sprintf("/builds/%v up --config %v", binaryReference, config.configpath)
-		downCmd = fmt.Sprintf("/builds/%v dow --config %v", binaryReference, config.configpath)
+		downCmd = fmt.Sprintf("/builds/%v down --config %v", binaryReference, config.configpath)
 	}
 
 	Convey("Pygmy Application Test: "+config.name, t, func() {
 
 		Convey("Provision environment", func() {
 			Convey("Image pulled", func() {
-				_, e := images.Pull(ctx, cli, "library/docker:dind")
-				So(e, ShouldBeNil)
+				if _, e := cli.ImageInspect(ctx, "docker:dind"); e != nil {
+					_, e = images.Pull(ctx, cli, "library/docker:dind")
+					So(e, ShouldBeNil)
+				}
 			})
 
 			Convey("Container created", func() {
-				currentWorkingDirectory, err := os.Getwd()
-				So(err, ShouldBeNil)
-				x, _ := containers.Create(ctx, cli, dindContainerName, container.Config{
+				// Remove any container left behind by a previous run.
+				_ = containers.Kill(ctx, cli, dindContainerName)
+				_ = containers.Remove(ctx, cli, dindContainerName)
+
+				x, err := containers.Create(ctx, cli, dindContainerName, container.Config{
 					Image: "docker:dind",
 				}, container.HostConfig{
 					AutoRemove: false,
 					Binds: []string{
-						fmt.Sprintf("%v%vbuilds%v:/builds", currentWorkingDirectory, string(os.PathSeparator), string(os.PathSeparator)),
+						fmt.Sprintf("%v:/builds", buildsDir),
 						fmt.Sprintf("%v:/examples", examplesDir),
 					},
 					Privileged: true,
 				}, network.NetworkingConfig{})
+				So(err, ShouldBeNil)
 
 				dindID = x.ID
 				So(dindID, ShouldNotEqual, "")
@@ -104,21 +115,26 @@ func setup(t *testing.T, config *config) {
 		Convey("Populating Daemon", func() {
 
 			Convey("Container has started the daemon", func() {
-				_, e := containers.Exec(ctx, cli, dindContainerName, "dockerd")
-				So(e, ShouldEqual, nil)
-				time.Sleep(time.Second * 2)
+				var d []byte
+				for i := 0; i < 60; i++ {
+					d, _ = containers.Exec(ctx, cli, dindContainerName, "docker info")
+					if strings.Contains(string(d), "Server Version") {
+						break
+					}
+					time.Sleep(time.Second)
+				}
+				So(string(d), ShouldContainSubstring, "Server Version")
 			})
 
-			e := containers.Start(ctx, cli, dindContainerName, container.StartOptions{})
-			if e != nil {
-				fmt.Println(e)
-			}
-
 			for _, image := range config.images {
-				Convey("Pulling "+image, func() {
-					_, e := containers.Exec(ctx, cli, dindContainerName, "docker pull "+image)
-					time.Sleep(time.Second * 2)
-					So(e, ShouldBeNil)
+				Convey("Loading "+image, func() {
+					if _, e := cli.ImageInspect(ctx, image); e != nil {
+						_, e = images.Pull(ctx, cli, image)
+						So(e, ShouldBeNil)
+					}
+					So(saveImage(ctx, cli, image, filepath.Join(buildsDir, "image.tar")), ShouldBeNil)
+					d, _ := containers.Exec(ctx, cli, dindContainerName, "docker load -i /builds/image.tar")
+					So(string(d), ShouldContainSubstring, "Loaded image")
 				})
 			}
 		})
@@ -194,16 +210,50 @@ func setup(t *testing.T, config *config) {
 			})
 			// System prune container...
 			Convey("Removing DinD Container", func() {
-				err := containers.Kill(ctx, cli, "exampleTestContainer")
+				err := containers.Kill(ctx, cli, dindContainerName)
 				So(err, ShouldBeNil)
-				err = containers.Remove(ctx, cli, "exampleTestContainer")
+				err = containers.Remove(ctx, cli, dindContainerName)
 				So(err, ShouldBeNil)
 			})
 		})
 	})
 }
 
-func prepareExamplesDir(t *testing.T) string {
+// prepareBuildsDir will compile pygmy for the given platform.
+func prepareBuildsDir(t *testing.T, binaryReference, goos, goarch string) string {
+	t.Helper()
+
+	tempBuildsDir := prepareTempDir(t, "pygmy-builds-")
+
+	build := exec.Command("go", "build", "-buildvcs=false", "-o", filepath.Join(tempBuildsDir, binaryReference), ".")
+	build.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, output)
+	}
+
+	return tempBuildsDir
+}
+
+// saveImage will export an image from the host daemon to a tarball.
+func saveImage(ctx context.Context, cli *client.Client, image, path string) error {
+	reader, err := cli.ImageSave(ctx, []string{image})
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+
+	file, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	_, err = io.Copy(file, reader)
+	return err
+}
+
+// prepareTempDir will create a temporary directory
+func prepareTempDir(t *testing.T, pattern string) string {
 	t.Helper()
 
 	currentWorkingDirectory, err := os.Getwd()
@@ -211,44 +261,16 @@ func prepareExamplesDir(t *testing.T) string {
 		t.Fatal(err)
 	}
 
-	sourceExamplesDir := filepath.Join(currentWorkingDirectory, "examples")
-	tempExamplesDir, err := os.MkdirTemp("", "pygmy-examples-")
+	tempDir, err := os.MkdirTemp(currentWorkingDirectory, "."+pattern)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	t.Cleanup(func() {
-		_ = os.RemoveAll(tempExamplesDir)
+		_ = os.RemoveAll(tempDir)
 	})
 
-	entries, err := os.ReadDir(sourceExamplesDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-
-		sourcePath := filepath.Join(sourceExamplesDir, entry.Name())
-		targetPath := filepath.Join(tempExamplesDir, entry.Name())
-
-		data, err := os.ReadFile(sourcePath)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		if entry.Name() == "pygmy.complex.yml" && runtime.GOARCH == "arm64" {
-			data = []byte(strings.ReplaceAll(string(data), "phpmyadmin/phpmyadmin", "arm64v8/phpmyadmin"))
-		}
-
-		if err := os.WriteFile(targetPath, data, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	return tempExamplesDir
+	return tempDir
 }
 
 // TestDefault will test an environment with no additional configuration.
@@ -257,7 +279,7 @@ func TestDefault(t *testing.T) {
 		name:               "default",
 		configpath:         "/examples/pygmy.basic.yml",
 		endpoints:          []string{"docker.amazee.io/stats", "mailhog.docker.amazee.io"},
-		images:             []string{"pygmystack/haproxy", "pygmystack/dnsmasq", "pygmystack/mailhog"},
+		images:             []string{"pygmystack/haproxy", "pygmystack/dnsmasq", "pygmystack/mailhog", "pygmystack/ssh-agent", "mbentley/cowsay"},
 		services:           []string{"amazeeio-haproxy", "amazeeio-dnsmasq", "amazeeio-mailhog"},
 		servicewithports:   []string{"amazeeio-haproxy", "amazeeio-mailhog"},
 		skipendpointchecks: false,
@@ -271,7 +293,7 @@ func TestCustom(t *testing.T) {
 		name:               "custom",
 		configpath:         "/examples/pygmy.complex.yml",
 		endpoints:          []string{"traefik.docker.amazee.io", "mailhog.docker.amazee.io", "http://phpmyadmin.docker.amazee.io"},
-		images:             []string{"pygmystack/ssh-agent", "pygmystack/mailhog", "phpmyadmin/phpmyadmin", "library/traefik:v2.1.3"},
+		images:             []string{"pygmystack/ssh-agent", "pygmystack/mailhog", "library/phpmyadmin", "library/traefik:v2.1.3"},
 		services:           []string{"unofficial-traefik-2", "unofficial-phpmyadmin", "amazeeio-mailhog"},
 		servicewithports:   []string{"amazeeio-mailhog", "unofficial-phpmyadmin", "unofficial-traefik-2"},
 		skipendpointchecks: false,

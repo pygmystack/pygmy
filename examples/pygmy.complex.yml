@@ -24,7 +24,7 @@ services:
 
   unofficial-phpmyadmin:
     Config:
-      Image: phpmyadmin/phpmyadmin
+      Image: library/phpmyadmin
       Env:
         - "PMA_ARBITRARY=1"
       Labels:
