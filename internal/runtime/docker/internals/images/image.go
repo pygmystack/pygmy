@@ -95,7 +95,6 @@ func Pull(ctx context.Context, cli *client.Client, image string) (string, error)
 	}
 
 	data, err := cli.ImagePull(ctx, image, img.PullOptions{})
-	d := json.NewDecoder(data)
 
 	type Event struct {
 		Status         string `json:"status"`
@@ -109,6 +108,7 @@ func Pull(ctx context.Context, cli *client.Client, image string) (string, error)
 
 	var event *Event
 	if err == nil {
+		d := json.NewDecoder(data)
 		for {
 			if err := d.Decode(&event); err != nil {
 				if err == io.EOF {
@@ -133,8 +133,8 @@ func Pull(ctx context.Context, cli *client.Client, image string) (string, error)
 	}
 
 	if strings.Contains(err.Error(), "pull access denied") {
-		return fmt.Sprintf("Error trying to update image %v: pull access denied", image), nil
+		return image, fmt.Errorf("error trying to update image %v: pull access denied", image)
 	}
 
-	return image, nil
+	return image, err
 }
